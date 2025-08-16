@@ -18,9 +18,18 @@
 (define-constant err-rental-expired (err u113))
 (define-constant err-not-renter (err u114))
 (define-constant err-not-rental-owner (err u115))
+(define-constant err-service-provider-not-found (err u116))
+(define-constant err-not-authorized-provider (err u117))
+(define-constant err-maintenance-not-found (err u118))
+(define-constant err-invalid-service-type (err u119))
+(define-constant err-maintenance-already-exists (err u120))
+(define-constant err-invalid-cost (err u121))
+(define-constant err-provider-already-registered (err u122))
 
 (define-data-var last-token-id uint u0)
 (define-data-var last-rental-id uint u0)
+(define-data-var last-maintenance-id uint u0)
+(define-data-var last-service-provider-id uint u0)
 
 (define-map vehicle-data
   uint
@@ -96,6 +105,72 @@
       payment-date: uint,
       payment-type: (string-ascii 20)
     })
+  }
+)
+
+(define-map service-providers
+  uint
+  {
+    provider-address: principal,
+    business-name: (string-ascii 100),
+    service-types: (list 10 (string-ascii 50)),
+    certification-level: uint,
+    rating: uint,
+    total-services: uint,
+    is-active: bool,
+    registered-at: uint
+  }
+)
+
+(define-map provider-by-address principal uint)
+
+(define-map maintenance-records
+  uint
+  {
+    vehicle-id: uint,
+    service-provider-id: uint,
+    service-type: (string-ascii 50),
+    description: (string-ascii 200),
+    cost: uint,
+    mileage-at-service: uint,
+    service-date: uint,
+    next-service-due: uint,
+    parts-replaced: (list 5 (string-ascii 100)),
+    is-warranty-work: bool,
+    owner-at-time: principal
+  }
+)
+
+(define-map vehicle-maintenance-history
+  uint
+  (list 20 uint)
+)
+
+(define-map maintenance-schedule
+  uint
+  {
+    vehicle-id: uint,
+    service-type: (string-ascii 50),
+    due-mileage: uint,
+    due-date: uint,
+    is-overdue: bool,
+    priority-level: uint
+  }
+)
+
+(define-map provider-service-history
+  uint
+  (list 50 uint)
+)
+
+(define-map vehicle-maintenance-stats
+  uint
+  {
+    total-maintenance-cost: uint,
+    last-service-date: uint,
+    services-count: uint,
+    average-service-interval: uint,
+    maintenance-rating: uint
   }
 )
 
@@ -303,6 +378,130 @@
     })
     (var-set last-rental-id rental-id)
     (ok rental-id)
+  )
+)
+
+(define-public (register-service-provider (business-name (string-ascii 100)) (service-types (list 10 (string-ascii 50))) (certification-level uint))
+  (let
+    (
+      (provider-id (+ (var-get last-service-provider-id) u1))
+      (existing-provider (map-get? provider-by-address tx-sender))
+    )
+    (asserts! (is-none existing-provider) err-provider-already-registered)
+    (asserts! (> (len business-name) u0) err-invalid-service-type)
+    (asserts! (> (len service-types) u0) err-invalid-service-type)
+    (map-set service-providers provider-id {
+      provider-address: tx-sender,
+      business-name: business-name,
+      service-types: service-types,
+      certification-level: certification-level,
+      rating: u500,
+      total-services: u0,
+      is-active: true,
+      registered-at: stacks-block-height
+    })
+    (map-set provider-by-address tx-sender provider-id)
+    (var-set last-service-provider-id provider-id)
+    (ok provider-id)
+  )
+)
+
+(define-public (update-provider-status (provider-id uint) (active bool))
+  (let
+    (
+      (provider (unwrap! (map-get? service-providers provider-id) err-service-provider-not-found))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (map-set service-providers provider-id (merge provider { is-active: active }))
+    (ok true)
+  )
+)
+
+(define-public (record-maintenance (vehicle-id uint) (service-type (string-ascii 50)) (description (string-ascii 200)) (cost uint) (parts-replaced (list 5 (string-ascii 100))) (is-warranty-work bool))
+  (let
+    (
+      (owner (unwrap! (nft-get-owner? vehicle-nft vehicle-id) err-vehicle-not-found))
+      (provider-id (unwrap! (map-get? provider-by-address tx-sender) err-not-authorized-provider))
+      (provider (unwrap! (map-get? service-providers provider-id) err-service-provider-not-found))
+      (vehicle-info (unwrap! (map-get? vehicle-data vehicle-id) err-vehicle-not-found))
+      (maintenance-id (+ (var-get last-maintenance-id) u1))
+      (current-mileage (get mileage vehicle-info))
+      (current-history (default-to (list) (map-get? vehicle-maintenance-history vehicle-id)))
+      (provider-history (default-to (list) (map-get? provider-service-history provider-id)))
+      (current-stats (default-to { total-maintenance-cost: u0, last-service-date: u0, services-count: u0, average-service-interval: u0, maintenance-rating: u0 } (map-get? vehicle-maintenance-stats vehicle-id)))
+    )
+    (asserts! (get is-active provider) err-not-authorized-provider)
+    (asserts! (> cost u0) err-invalid-cost)
+    (asserts! (> (len service-type) u0) err-invalid-service-type)
+    (map-set maintenance-records maintenance-id {
+      vehicle-id: vehicle-id,
+      service-provider-id: provider-id,
+      service-type: service-type,
+      description: description,
+      cost: cost,
+      mileage-at-service: current-mileage,
+      service-date: stacks-block-height,
+      next-service-due: (+ stacks-block-height u5000),
+      parts-replaced: parts-replaced,
+      is-warranty-work: is-warranty-work,
+      owner-at-time: owner
+    })
+    (map-set vehicle-maintenance-history vehicle-id 
+      (unwrap! (as-max-len? (append current-history maintenance-id) u20) (err u999)))
+    (map-set provider-service-history provider-id 
+      (unwrap! (as-max-len? (append provider-history maintenance-id) u50) (err u999)))
+    (map-set service-providers provider-id (merge provider { 
+      total-services: (+ (get total-services provider) u1) 
+    }))
+    (map-set vehicle-maintenance-stats vehicle-id {
+      total-maintenance-cost: (+ (get total-maintenance-cost current-stats) cost),
+      last-service-date: stacks-block-height,
+      services-count: (+ (get services-count current-stats) u1),
+      average-service-interval: (if (> (get services-count current-stats) u0) 
+        (/ (- stacks-block-height (get last-service-date current-stats)) (get services-count current-stats)) u0),
+      maintenance-rating: (if is-warranty-work u1000 u800)
+    })
+    (var-set last-maintenance-id maintenance-id)
+    (ok maintenance-id)
+  )
+)
+
+(define-public (schedule-maintenance (vehicle-id uint) (service-type (string-ascii 50)) (due-mileage uint) (due-date uint) (priority-level uint))
+  (let
+    (
+      (owner (unwrap! (nft-get-owner? vehicle-nft vehicle-id) err-vehicle-not-found))
+      (vehicle-info (unwrap! (map-get? vehicle-data vehicle-id) err-vehicle-not-found))
+      (current-mileage (get mileage vehicle-info))
+    )
+    (asserts! (is-eq tx-sender owner) err-not-token-owner)
+    (asserts! (> due-mileage current-mileage) err-invalid-cost)
+    (asserts! (> due-date stacks-block-height) err-invalid-cost)
+    (asserts! (<= priority-level u3) err-invalid-service-type)
+    (map-set maintenance-schedule vehicle-id {
+      vehicle-id: vehicle-id,
+      service-type: service-type,
+      due-mileage: due-mileage,
+      due-date: due-date,
+      is-overdue: false,
+      priority-level: priority-level
+    })
+    (ok true)
+  )
+)
+
+(define-public (rate-service-provider (provider-id uint) (rating uint))
+  (let
+    (
+      (provider (unwrap! (map-get? service-providers provider-id) err-service-provider-not-found))
+      (current-rating (get rating provider))
+      (total-services (get total-services provider))
+      (new-rating (if (> total-services u0) 
+        (/ (+ (* current-rating total-services) rating) (+ total-services u1)) rating))
+    )
+    (asserts! (<= rating u1000) err-invalid-cost)
+    (asserts! (> rating u0) err-invalid-cost)
+    (map-set service-providers provider-id (merge provider { rating: new-rating }))
+    (ok true)
   )
 )
 
@@ -526,3 +725,94 @@
     (err err-rental-not-found)
   )
 )
+
+(define-read-only (get-service-provider (provider-id uint))
+  (ok (map-get? service-providers provider-id))
+)
+
+(define-read-only (get-provider-by-address (provider-address principal))
+  (match (map-get? provider-by-address provider-address)
+    provider-id (ok (map-get? service-providers provider-id))
+    (ok none)
+  )
+)
+
+(define-read-only (get-maintenance-record (maintenance-id uint))
+  (ok (map-get? maintenance-records maintenance-id))
+)
+
+(define-read-only (get-vehicle-maintenance-history (vehicle-id uint))
+  (ok (map-get? vehicle-maintenance-history vehicle-id))
+)
+
+(define-read-only (get-vehicle-maintenance-stats (vehicle-id uint))
+  (ok (map-get? vehicle-maintenance-stats vehicle-id))
+)
+
+(define-read-only (get-maintenance-schedule (vehicle-id uint))
+  (ok (map-get? maintenance-schedule vehicle-id))
+)
+
+(define-read-only (get-provider-service-history (provider-id uint))
+  (ok (map-get? provider-service-history provider-id))
+)
+
+(define-read-only (get-last-maintenance-id)
+  (ok (var-get last-maintenance-id))
+)
+
+(define-read-only (get-last-service-provider-id)
+  (ok (var-get last-service-provider-id))
+)
+
+(define-read-only (is-maintenance-overdue (vehicle-id uint))
+  (match (map-get? maintenance-schedule vehicle-id)
+    schedule
+      (ok (or (>= stacks-block-height (get due-date schedule)) 
+              (match (map-get? vehicle-data vehicle-id)
+                vehicle-info (>= (get mileage vehicle-info) (get due-mileage schedule))
+                false)))
+    (ok false)
+  )
+)
+
+(define-read-only (calculate-vehicle-maintenance-score (vehicle-id uint))
+  (match (map-get? vehicle-maintenance-stats vehicle-id)
+    stats
+      (let
+        (
+          (services-count (get services-count stats))
+          (maintenance-rating (get maintenance-rating stats))
+          (total-cost (get total-maintenance-cost stats))
+        )
+        (if (> services-count u0)
+          (ok (+ (* maintenance-rating u60) (* (if (< total-cost u50000) u40 u20) u1)))
+          (ok u500)
+        )
+      )
+    (ok u500)
+  )
+)
+
+(define-read-only (get-next-maintenance-due (vehicle-id uint))
+  (match (map-get? maintenance-schedule vehicle-id)
+    schedule
+      (match (map-get? vehicle-data vehicle-id)
+        vehicle-info
+          (let
+            (
+              (blocks-until-due (if (> (get due-date schedule) stacks-block-height) 
+                (- (get due-date schedule) stacks-block-height) u0))
+              (mileage-until-due (if (> (get due-mileage schedule) (get mileage vehicle-info)) 
+                (- (get due-mileage schedule) (get mileage vehicle-info)) u0))
+            )
+            (ok { blocks-until-due: blocks-until-due, mileage-until-due: mileage-until-due })
+          )
+        (err err-vehicle-not-found)
+      )
+    (err err-maintenance-not-found)
+  )
+)
+
+
+
