@@ -25,6 +25,13 @@
 (define-constant err-maintenance-already-exists (err u120))
 (define-constant err-invalid-cost (err u121))
 (define-constant err-provider-already-registered (err u122))
+(define-constant err-not-insured (err u123))
+(define-constant err-already-insured (err u124))
+(define-constant err-claim-not-found (err u125))
+(define-constant err-claim-already-processed (err u126))
+(define-constant err-invalid-coverage-type (err u127))
+(define-constant err-premium-calculation-failed (err u128))
+(define-constant err-insufficient-coverage (err u129))
 
 (define-data-var last-token-id uint u0)
 (define-data-var last-rental-id uint u0)
@@ -811,6 +818,275 @@
         (err err-vehicle-not-found)
       )
     (err err-maintenance-not-found)
+  )
+)
+
+;; Vehicle Insurance System
+(define-data-var last-insurance-policy-id uint u0)
+(define-data-var last-claim-id uint u0)
+
+;; Insurance coverage types and base rates
+(define-constant COVERAGE-LIABILITY u1)
+(define-constant COVERAGE-COLLISION u2)
+(define-constant COVERAGE-COMPREHENSIVE u3)
+(define-constant COVERAGE-FULL u4)
+
+;; Base premium rates (per 1000 blocks ~ 7 days)
+(define-constant BASE-LIABILITY-RATE u50000)
+(define-constant BASE-COLLISION-RATE u75000)
+(define-constant BASE-COMPREHENSIVE-RATE u60000)
+(define-constant BASE-FULL-RATE u150000)
+
+;; Insurance policies for vehicles
+(define-map vehicle-insurance-policies
+  uint ;; vehicle-id
+  {
+    policy-id: uint,
+    coverage-type: uint,
+    premium-amount: uint,
+    coverage-limit: uint,
+    deductible: uint,
+    start-block: uint,
+    end-block: uint,
+    is-active: bool,
+    claims-count: uint,
+    total-claims-paid: uint
+  }
+)
+
+;; Insurance claims tracking
+(define-map insurance-claims
+  uint ;; claim-id
+  {
+    policy-id: uint,
+    vehicle-id: uint,
+    claimant: principal,
+    claim-type: (string-ascii 50),
+    description: (string-ascii 200),
+    claim-amount: uint,
+    filed-at: uint,
+    status: (string-ascii 20),
+    adjuster-notes: (string-ascii 300),
+    settlement-amount: uint,
+    processed-at: uint
+  }
+)
+
+;; Purchase insurance policy for a vehicle
+(define-public (purchase-vehicle-insurance
+  (vehicle-id uint)
+  (coverage-type uint)
+  (coverage-duration uint) ;; in blocks
+  (coverage-limit uint)
+  (deductible uint)
+)
+  (let (
+    (owner (unwrap! (nft-get-owner? vehicle-nft vehicle-id) err-vehicle-not-found))
+    (vehicle-info (unwrap! (map-get? vehicle-data vehicle-id) err-vehicle-not-found))
+    (existing-policy (map-get? vehicle-insurance-policies vehicle-id))
+    (policy-id (+ (var-get last-insurance-policy-id) u1))
+    (premium (calculate-insurance-premium vehicle-id coverage-type coverage-duration coverage-limit deductible))
+  )
+    (asserts! (is-eq tx-sender owner) err-not-token-owner)
+    (asserts! (is-none existing-policy) err-already-insured)
+    (asserts! (<= coverage-type COVERAGE-FULL) err-invalid-coverage-type)
+    (asserts! (> coverage-duration u0) err-invalid-cost)
+    (asserts! (>= (stx-get-balance tx-sender) premium) err-insufficient-funds)
+    
+    ;; Transfer premium to contract
+    (try! (stx-transfer? premium tx-sender (as-contract tx-sender)))
+    
+    ;; Create insurance policy
+    (map-set vehicle-insurance-policies vehicle-id {
+      policy-id: policy-id,
+      coverage-type: coverage-type,
+      premium-amount: premium,
+      coverage-limit: coverage-limit,
+      deductible: deductible,
+      start-block: stacks-block-height,
+      end-block: (+ stacks-block-height coverage-duration),
+      is-active: true,
+      claims-count: u0,
+      total-claims-paid: u0
+    })
+    
+    (var-set last-insurance-policy-id policy-id)
+    (ok policy-id)
+  )
+)
+
+;; File an insurance claim
+(define-public (file-insurance-claim
+  (vehicle-id uint)
+  (claim-type (string-ascii 50))
+  (description (string-ascii 200))
+  (claim-amount uint)
+)
+  (let (
+    (owner (unwrap! (nft-get-owner? vehicle-nft vehicle-id) err-vehicle-not-found))
+    (policy (unwrap! (map-get? vehicle-insurance-policies vehicle-id) err-not-insured))
+    (claim-id (+ (var-get last-claim-id) u1))
+  )
+    (asserts! (is-eq tx-sender owner) err-not-token-owner)
+    (asserts! (get is-active policy) err-not-insured)
+    (asserts! (< stacks-block-height (get end-block policy)) err-not-insured)
+    (asserts! (<= claim-amount (get coverage-limit policy)) err-insufficient-coverage)
+    (asserts! (> claim-amount u0) err-invalid-cost)
+    
+    ;; Create claim record
+    (map-set insurance-claims claim-id {
+      policy-id: (get policy-id policy),
+      vehicle-id: vehicle-id,
+      claimant: tx-sender,
+      claim-type: claim-type,
+      description: description,
+      claim-amount: claim-amount,
+      filed-at: stacks-block-height,
+      status: "filed",
+      adjuster-notes: "",
+      settlement-amount: u0,
+      processed-at: u0
+    })
+    
+    ;; Update policy claims count
+    (map-set vehicle-insurance-policies vehicle-id 
+      (merge policy { claims-count: (+ (get claims-count policy) u1) }))
+    
+    (var-set last-claim-id claim-id)
+    (ok claim-id)
+  )
+)
+
+;; Process insurance claim (admin/adjuster function)
+(define-public (process-insurance-claim
+  (claim-id uint)
+  (approved bool)
+  (settlement-amount uint)
+  (adjuster-notes (string-ascii 300))
+)
+  (let (
+    (claim (unwrap! (map-get? insurance-claims claim-id) err-claim-not-found))
+    (policy (unwrap! (map-get? vehicle-insurance-policies (get vehicle-id claim)) err-not-insured))
+    (final-settlement (if approved settlement-amount u0))
+    (status (if approved "approved" "denied"))
+  )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-eq (get status claim) "filed") err-claim-already-processed)
+    
+    ;; Update claim status
+    (map-set insurance-claims claim-id (merge claim {
+      status: status,
+      settlement-amount: final-settlement,
+      adjuster-notes: adjuster-notes,
+      processed-at: stacks-block-height
+    }))
+    
+    ;; If approved, transfer settlement to claimant
+    (if approved
+      (begin
+        (try! (as-contract (stx-transfer? final-settlement tx-sender (get claimant claim))))
+        (map-set vehicle-insurance-policies (get vehicle-id claim)
+          (merge policy { 
+            total-claims-paid: (+ (get total-claims-paid policy) final-settlement)
+          }))
+      )
+      true
+    )
+    (ok final-settlement)
+  )
+)
+
+;; Calculate insurance premium based on vehicle and coverage factors
+(define-private (calculate-insurance-premium
+  (vehicle-id uint)
+  (coverage-type uint)
+  (duration uint)
+  (coverage-limit uint)
+  (deductible uint)
+)
+  (let (
+    (vehicle-info (unwrap-panic (map-get? vehicle-data vehicle-id)))
+    (maintenance-stats (default-to 
+      { total-maintenance-cost: u0, last-service-date: u0, services-count: u0, average-service-interval: u0, maintenance-rating: u500 }
+      (map-get? vehicle-maintenance-stats vehicle-id)))
+    (base-rate (if (is-eq coverage-type COVERAGE-LIABILITY) 
+                  BASE-LIABILITY-RATE
+                  (if (is-eq coverage-type COVERAGE-COLLISION)
+                     BASE-COLLISION-RATE
+                     (if (is-eq coverage-type COVERAGE-COMPREHENSIVE)
+                        BASE-COMPREHENSIVE-RATE
+                        BASE-FULL-RATE))))
+    (age-factor (if (> (- u2024 (get year vehicle-info)) u10) u120 u100))
+    (maintenance-factor (/ (get maintenance-rating maintenance-stats) u10))
+    (coverage-factor (/ coverage-limit u100000))
+    (deductible-factor (if (> deductible u10000) u90 u100))
+    (duration-periods (/ duration u1000))
+    (total-premium (/ (* base-rate duration-periods age-factor maintenance-factor coverage-factor deductible-factor) u1000000))
+  )
+    total-premium
+  )
+)
+
+;; Cancel insurance policy
+(define-public (cancel-insurance-policy (vehicle-id uint))
+  (let (
+    (owner (unwrap! (nft-get-owner? vehicle-nft vehicle-id) err-vehicle-not-found))
+    (policy (unwrap! (map-get? vehicle-insurance-policies vehicle-id) err-not-insured))
+    (remaining-blocks (if (> (get end-block policy) stacks-block-height)
+                        (- (get end-block policy) stacks-block-height) u0))
+    (total-duration (- (get end-block policy) (get start-block policy)))
+    (refund-amount (if (> remaining-blocks u0)
+                     (/ (* (get premium-amount policy) remaining-blocks) total-duration) u0))
+  )
+    (asserts! (is-eq tx-sender owner) err-not-token-owner)
+    (asserts! (get is-active policy) err-not-insured)
+    
+    ;; Deactivate policy
+    (map-set vehicle-insurance-policies vehicle-id (merge policy { is-active: false }))
+    
+    ;; Process refund if applicable
+    (if (> refund-amount u1000) ;; Only refund if meaningful amount
+      (try! (as-contract (stx-transfer? refund-amount tx-sender owner)))
+      true
+    )
+    
+    (ok refund-amount)
+  )
+)
+
+;; Read-only functions for insurance
+(define-read-only (get-vehicle-insurance-policy (vehicle-id uint))
+  (ok (map-get? vehicle-insurance-policies vehicle-id))
+)
+
+(define-read-only (get-insurance-claim (claim-id uint))
+  (ok (map-get? insurance-claims claim-id))
+)
+
+(define-read-only (is-vehicle-insured (vehicle-id uint))
+  (match (map-get? vehicle-insurance-policies vehicle-id)
+    policy (ok (and (get is-active policy) (< stacks-block-height (get end-block policy))))
+    (ok false)
+  )
+)
+
+(define-read-only (calculate-insurance-quote
+  (vehicle-id uint)
+  (coverage-type uint)
+  (duration uint)
+  (coverage-limit uint)
+  (deductible uint)
+)
+  (let (
+    (premium (calculate-insurance-premium vehicle-id coverage-type duration coverage-limit deductible))
+  )
+    (ok {
+      premium-amount: premium,
+      coverage-type: coverage-type,
+      coverage-limit: coverage-limit,
+      deductible: deductible,
+      duration-blocks: duration
+    })
   )
 )
 
